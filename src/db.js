@@ -17,6 +17,11 @@ CREATE TABLE IF NOT EXISTS signals (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_user_created ON signals(user_id, created_at);
+CREATE TABLE IF NOT EXISTS rate_limit_tokens (
+  user_id TEXT PRIMARY KEY,
+  token_count INTEGER NOT NULL,
+  window_start_ms INTEGER NOT NULL
+);
 `);
 
 // failure simulation
@@ -51,4 +56,32 @@ export function listSignals(userId, limit) {
     'SELECT id, user_id as userId, type, payload, idempotency_key as idempotencyKey, created_at as createdAt FROM signals WHERE user_id = ? ORDER BY created_at DESC LIMIT ?'
   );
   return stmt.all(userId, limit);
+}
+
+export function checkAndConsumeRateLimit(userId, limitsPerMin, nowMs) {
+  maybeFail();
+  const WINDOW_MS = 60_000;
+  
+  // Get current rate limit entry
+  const getStmt = db.prepare('SELECT token_count, window_start_ms FROM rate_limit_tokens WHERE user_id = ?');
+  let entry = getStmt.get(userId);
+  
+  // Reset window if expired
+  if (!entry || nowMs - entry.window_start_ms >= WINDOW_MS) {
+    entry = { token_count: 0, window_start_ms: nowMs };
+  }
+  
+  // Check if limit exceeded
+  const ok = entry.token_count < limitsPerMin;
+  
+  // Update token count
+  const updateStmt = db.prepare(
+    'INSERT INTO rate_limit_tokens (user_id, token_count, window_start_ms) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET token_count = excluded.token_count, window_start_ms = excluded.window_start_ms'
+  );
+  updateStmt.run(userId, entry.token_count + 1, entry.window_start_ms);
+  
+  const remaining = Math.max(limitsPerMin - entry.token_count - 1, 0);
+  const resetMs = entry.window_start_ms + WINDOW_MS;
+  
+  return { ok, remaining, resetMs };
 }

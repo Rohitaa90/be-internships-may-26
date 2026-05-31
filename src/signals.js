@@ -3,6 +3,23 @@ import { checkAndConsume } from './rateLimit.js';
 
 function nowMs(){ return Date.now(); }
 
+async function retryWithBackoff(fn, maxAttempts = 3) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return fn();
+    } catch (e) {
+      if (e.code !== 'SQLITE_BUSY' || attempt === maxAttempts) {
+        throw e;
+      }
+      // Exponential backoff with jitter: 100ms * 2^(attempt-1) + jitter
+      const baseDelay = 100 * Math.pow(2, attempt - 1);
+      const jitter = Math.random() * 0.4 * baseDelay - 0.2 * baseDelay; // ±20%
+      const delay = baseDelay + jitter;
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+}
+
 export async function postSignal(req, reply) {
   const idem = req.headers['idempotency-key'] || null;
   const { userId, type, payload } = req.body || {};
@@ -15,13 +32,13 @@ export async function postSignal(req, reply) {
 
   if (idem) {
     const existing = getByIdemKey(idem);
-    if (existing) return existing;
+    if (existing) return reply.send(existing);
   }
 
   try {
     const t = nowMs();
-    const info = insertSignal(userId, type, payload, idem, t);
-    return { id: info.lastInsertRowid, userId, type, payload: String(payload), idempotencyKey: idem, createdAt: t };
+    const info = await retryWithBackoff(() => insertSignal(userId, type, payload, idem, t));
+    return reply.send({ id: info.lastInsertRowid, userId, type, payload: String(payload), idempotencyKey: idem, createdAt: t });
   } catch (e) {
     req.log.error({ err: e, ctx: 'insertSignal' });
     return reply.code(503).send({ error: 'db_unavailable' });
@@ -34,7 +51,7 @@ export async function getSignals(req, reply) {
   const lim = Math.min(Number(limit) || 20, 100);
   try {
     const rows = listSignals(userId, lim);
-    return { items: rows };
+    return reply.send({ items: rows });
   } catch (e) {
     req.log.error({ err: e, ctx: 'listSignals' });
     return reply.code(503).send({ error: 'db_unavailable' });
